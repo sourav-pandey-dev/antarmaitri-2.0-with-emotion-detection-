@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Antar Maitri | Emotion-Aware AI Consultation</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <style>
+        body {
+            background: linear-gradient(to right,#2a1b4a,#5d3b8c,#a85b26);
+            font-family: Arial, sans-serif;
+            color: white;
+            margin: 0;
+            padding: 20px;
+        }
+        h1 { margin-bottom: 20px; }
+
+        .container {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+        }
+        .card {
+            background: rgba(0,0,0,0.5);
+            padding: 20px;
+            border-radius: 16px;
+        }
+        #video { width: 100%; border-radius: 12px; }
+
+        #log {
+            height: 350px;
+            overflow-y: auto;
+            background: rgba(0,0,0,0.3);
+            padding: 10px;
+            border-radius: 12px;
+            white-space: pre-line;
+            margin-bottom: 15px;
+        }
+
+        textarea {
+            width: 100%;
+            background: rgba(0,0,0,0.4);
+            color:white;
+            padding: 10px;
+            border-radius: 10px;
+            border: 1px solid #666;
+            resize: vertical;
+            min-height: 70px;
+        }
+
+        .send-btn {
+            background:#d66927;
+            padding:10px 20px;
+            border-radius:20px;
+            border:none;
+            cursor:pointer;
+            color:white;
+            margin-left: 10px;
+        }
+        .mic-btn {
+            background:transparent;
+            border:1px solid white;
+            padding:8px 16px;
+            border-radius:20px;
+            cursor:pointer;
+            color:white;
+        }
+        .mic-btn.recording {
+            background:#e74c3c;
+            border-color:#e74c3c;
+        }
+    </style>
+</head>
+
+<body>
+
+<h1>Antar Maitri — Emotion-Aware AI Consultation</h1>
+
+<div class="container">
+
+    <!-- ===== LEFT PANEL ===== -->
+    <div class="card">
+        <h2>Live Emotion Insight</h2>
+        <img id="video" src="/video_feed">
+        <p>Emotion: <span id="emotion-label">Loading...</span></p>
+    </div>
+
+    <!-- ===== RIGHT PANEL ===== -->
+    <div class="card">
+        <h2>Consult Now</h2>
+
+        <div id="log"></div>
+
+        <textarea id="text" placeholder="Share what's on your mind..."></textarea>
+
+        <br><br>
+
+        <button class="mic-btn" id="mic-btn">
+            🎤 <span id="mic-label">Tap to talk</span>
+        </button>
+
+        <button class="send-btn" id="send-btn">Send ➤</button>
+    </div>
+</div>
+
+
+<script>
+    const logDiv = document.getElementById("log");
+    const emotionLabel = document.getElementById("emotion-label");
+    const micBtn = document.getElementById("mic-btn");
+    const micLabel = document.getElementById("mic-label");
+    const sendBtn = document.getElementById("send-btn");
+
+    let latestEmotion = "neutral";
+    let mediaRecorder = null;
+    let audioChunks = [];
+    let isRecording = false;
+    let audioCtx = null;
+
+    /* ------------------------- LOGGING ------------------------- */
+    function addMessage(role, text) {
+        const p = document.createElement("div");
+        p.textContent = (role === "user" ? "You: " : "Antar Maitri: ") + text;
+        logDiv.appendChild(p);
+        logDiv.scrollTop = logDiv.scrollHeight;
+    }
+
+    /* ------------------------- EMOTION POLL ------------------------- */
+    async function pollEmotion() {
+        try {
+            const res = await fetch("/current_emotion");
+            const data = await res.json();
+            emotionLabel.textContent = data.emotion;
+            latestEmotion = data.emotion;
+        } catch (e) {
+            // fail silently, keep UI smooth
+        }
+        setTimeout(pollEmotion, 1500);
+    }
+    pollEmotion();
+
+    /* ------------------------- TEXT SEND ------------------------- */
+    sendBtn.onclick = async () => {
+        const text = document.getElementById("text").value.trim();
+        if (!text) return;
+
+        addMessage("user", text);
+
+        const fd = new FormData();
+        fd.append("text", text);
+        fd.append("emotion", latestEmotion);
+
+        sendBtn.disabled = true;
+
+        const res = await fetch("/chat", { method: "POST", body: fd });
+        const data = await res.json();
+        addMessage("bot", data.reply);
+
+        sendBtn.disabled = false;
+        document.getElementById("text").value = "";
+    };
+
+    /* ---------------------- MICROPHONE LOGIC ---------------------- */
+    micBtn.onclick = async () => {
+        if (!isRecording) {
+            try {
+                // Ask for microphone
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+                // Create/reuse AudioContext
+                if (!audioCtx) audioCtx = new AudioContext({ sampleRate: 16000 });
+                await audioCtx.resume();
+
+                audioChunks = [];
+
+                // 🔥 CRITICAL: small delay so mic actually starts feeding (Windows/Chrome quirk)
+                await new Promise(resolve => setTimeout(resolve, 300));
+
+                // 🔥 Safest options for Windows
+                const options = { mimeType: "audio/webm;codecs=opus" };
+                if (!MediaRecorder.isTypeSupported(options.mimeType)) {
+                    options.mimeType = "audio/webm";
+                }
+
+                mediaRecorder = new MediaRecorder(stream, options);
+
+                mediaRecorder.ondataavailable = (e) => {
+                    if (e.data.size > 0) {
+                        audioChunks.push(e.data);
+                    }
+                };
+
+                mediaRecorder.onstop = async () => {
+                    // Stop the tracks
+                    stream.getTracks().forEach(t => t.stop());
+
+                    // Let the last chunk flush
+                    await new Promise(res => setTimeout(res, 200));
+
+                    const blob = new Blob(audioChunks, { type: "audio/webm" });
+
+                    // If still zero, mic captured nothing
+                    if (blob.size === 0) {
+                        addMessage("bot", "I couldn’t hear anything. Try again, maybe a bit louder or closer to the mic.");
+                        return;
+                    }
+
+                    const wavBlob = await convertToWav(blob);
+
+                    addMessage("user", "[voice message]");
+
+                    const fd = new FormData();
+                    fd.append("audio", wavBlob, "voice.wav");
+                    fd.append("emotion", latestEmotion);
+
+                    const res = await fetch("/chat", { method:"POST", body:fd });
+                    const data = await res.json();
+                    addMessage("bot", data.reply);
+                };
+
+                mediaRecorder.start();
+
+                isRecording = true;
+                micBtn.classList.add("recording");
+                micLabel.textContent = "Listening… tap to stop";
+
+            } catch (err) {
+                console.error(err);
+                alert("Microphone permission denied or unavailable.");
+            }
+
+        } else {
+            mediaRecorder.stop();
+            isRecording = false;
+            micBtn.classList.remove("recording");
+            micLabel.textContent = "Tap to talk";
+        }
+    };
+
+    /* -------------------- WAV CONVERSION HELPERS -------------------- */
+    async function convertToWav(blob) {
+        const audioCtx2 = new AudioContext({ sampleRate:16000 });
+        await audioCtx2.resume();
+
+        const buffer = await blob.arrayBuffer();
+        const decoded = await audioCtx2.decodeAudioData(buffer);
+
+        const offline = new OfflineAudioContext({
+            numberOfChannels:1,
+            length:decoded.length,
+            sampleRate:16000
+        });
+
+        const src = offline.createBufferSource();
+        src.buffer = decoded;
+        src.connect(offline.destination);
+        src.start();
+
+        const rendered = await offline.startRendering();
+        return new Blob([audioBufferToWav(rendered)], { type:"audio/wav" });
+    }
+
+    function audioBufferToWav(buffer) {
+        const samples = buffer.getChannelData(0);
+        const wav = new ArrayBuffer(44 + samples.length * 2);
+        const view = new DataView(wav);
+
+        function writeString(o, s){ for(let i=0;i<s.length;i++) view.setUint8(o+i, s.charCodeAt(i)); }
+
+        writeString(0,"RIFF");
+        view.setUint32(4, 36 + samples.length*2, true);
+        writeString(8,"WAVE");
+        writeString(12,"fmt ");
+        view.setUint32(16,16,true);
+        view.setUint16(20,1,true);
+        view.setUint16(22,1,true);
+        view.setUint32(24,16000,true);
+        view.setUint32(28,16000*2,true);
+        view.setUint16(32,2,true);
+        view.setUint16(34,16,true);
+        writeString(36,"data");
+        view.setUint32(40,samples.length*2,true);
+
+        let offset = 44;
+        for (let i=0; i<samples.length; i++, offset+=2) {
+            let s = Math.max(-1, Math.min(1, samples[i]));
+            view.setInt16(offset, s<0? s*0x8000 : s*0x7FFF, true);
+        }
+
+        return wav;
+    }
+
+</script>
+
+</body>
+</html>
